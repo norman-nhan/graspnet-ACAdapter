@@ -19,6 +19,9 @@ class GeometryCost:
     """
     def __init__(
         self,
+        # min_inner_points, # legacy
+        # max_collision_points, # legacy
+        # penetration_tol, # legacy
         min_quality: float,
         chunk: int = 128,
         finger_length=0.06,
