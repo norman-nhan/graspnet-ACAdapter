@@ -1,3 +1,33 @@
+**This repo is forked from [original graspnet](https://github.com/graspnet/graspnet-baseline) with my modification.**
+
+# Affordance Conditioned Adapter
+I train an adapter to rerank grasp candidates with given point cloud and human grasp affordance to choose grasp candidates that will not obstruct human grasp during hand over.
+## Prepare data
+During training only adapter parameters are trained. Therefore, the dataset to refined adapter doesn't need to include grasp pose groundtruth. We only need point cloud and affordance score [0, 1].
+```
+gdown <dataset_url> -O data
+```
+## Train adapter
+```
+python train_adapter.py --config configs/train_adapterv2.yaml
+```
+## Inference with adapter
+```
+python infer_w_adapter.py \
+--input /path/to/data.npz \
+--adapter_ckpt /path/to/adapter/ckpt.pt \
+--graspnet_ckpt ckpts/graspnet-rs.tar \
+--output /save/path/name.npz \
+--diameter_m 0.1 # point cloud longest axis diameter [meters]
+```
+## View results
+```
+python visualize_grasp.py \
+--path /path/to/pred.npz \
+--diameter-m 0.1 # have to match diameter_m used in inference. I will fix this soon.
+```
+![alt demo iamge](demo.png)
+
 # GraspNet Baseline
 Baseline model for "GraspNet-1Billion: A Large-Scale Benchmark for General Object Grasping" (CVPR 2020).
 
