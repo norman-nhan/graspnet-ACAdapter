@@ -15,16 +15,14 @@ python train_adapter.py --config configs/train_adapterv2.yaml
 ```
 python infer_w_adapter.py \
 --input /path/to/data.npz \
---adapter_ckpt /path/to/adapter/ckpt.pt \
---graspnet_ckpt ckpts/graspnet-rs.tar \
+--adapter /path/to/adapter/ckpt.pt \
+--graspnet ckpts/graspnet-rs.tar \
 --output /save/path/name.npz \
---diameter_m 0.1 # point cloud longest axis diameter [meters]
+--diameter 0.1 # sphere diameter that point cloud fit in
 ```
 ## View results
 ```
-python visualize_grasp.py \
---path /path/to/pred.npz \
---diameter-m 0.1 # have to match diameter_m used in inference. I will fix this soon.
+python visualize_grasp.py --path /path/to/pred.npz
 ```
 ![alt demo iamge](demo.png)
 

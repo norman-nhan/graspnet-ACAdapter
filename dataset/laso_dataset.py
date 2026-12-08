@@ -134,7 +134,7 @@ def load_npz(file: str):
 def metricize_points(points, diameter_m, rotation_radians=0.0):
     """This function do the following: 
     1. Center point cloud
-    2. Scale point cloud to diameter_m/2
+    2. Scale point cloud to fit inside a sphere with raidus=diameter_m/2
     3. Rotate point cloud by rotation_radians around z-axis
     4. Return the transformed point cloud
 
