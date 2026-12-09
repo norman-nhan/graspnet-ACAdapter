@@ -1,6 +1,5 @@
 import torch
 
-
 class Metric:
     def __init__(self):
         self.reset()

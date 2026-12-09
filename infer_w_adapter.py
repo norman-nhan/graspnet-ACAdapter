@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from models.adapter import AffordanceGraspNet, decode_best
+from models.adapter_origin import AffordanceGraspNet, decode_best
 from dataset.laso_dataset import metricize_points, load_npz
 from utils.geometry_cost import GeometryCost
 
@@ -18,10 +18,10 @@ def main():
     # -------------------
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', required=True, help='NPZ with points and affordance arrays')
-    parser.add_argument('--diameter', type=float, default=None, help="Diameter of the sphere that point cloud will be scaled to fit in.")
-    parser.add_argument('--adapter', required=True)
-    parser.add_argument('--graspnet', default=None)
     parser.add_argument('--output', required=True)
+    parser.add_argument('--adapter', required=True)
+    parser.add_argument('--diameter', type=float, default=None, help="Diameter of the sphere that point cloud will be scaled to fit in.")
+    parser.add_argument('--graspnet', default="ckpts/graspnet-rs.tar")
     parser.add_argument('--max-seeds', type=int, default=128)
     parser.add_argument('--pool-views', type=int, default=5)
     parser.add_argument('--eval-views', type=int, default=1)

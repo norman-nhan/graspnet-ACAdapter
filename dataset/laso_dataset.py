@@ -113,9 +113,9 @@ def split_dataset(
     val_paths = paths[int(train):int(train+val)]
     test_paths = paths[int(train+val):]
     logging.info(
-        f"train: {len(train_paths)}"
-        f"val: {len(val_paths)}"
-        f"test: {len(test_paths)}"
+        f"train: {len(train_paths)} "
+        f"val: {len(val_paths)} "
+        f"test: {len(test_paths)} "
     )
     return {
         "train": train_paths,

@@ -91,7 +91,7 @@ class HumanObstructDetector:
         # Construct right finger box
         right_finger_min = self.create_3dbox(finger_back, half_width, -half_height)
         right_finger_max = self.create_3dbox(finger_front, right_outer_y, half_height)
- 
+
         # Construct palm box
         palm_min = self.create_3dbox(finger_back - self.palm_thickness, left_outer_y, -half_height)
         palm_max = self.create_3dbox(finger_back, right_outer_y, half_height)

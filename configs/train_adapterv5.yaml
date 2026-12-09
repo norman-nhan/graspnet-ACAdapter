@@ -1,0 +1,66 @@
+# new architecture
+dataset:
+  root: data/full_shape_laso_separate_2048
+  point_count: 2048
+  affordance_types: [grasp, wrap_grasp]
+  validation_fraction: 0.1
+  test_fraction: 0.1
+  # LASO shapes are normalized and contain no metric size. Sample a plausible
+  # diameter so GraspNet's metric crop radii have an explicit interpretation.
+  diameter_min_m: 0.08
+  diameter_max_m: 0.20
+
+model:
+  base_checkpoint: ckpts/graspnet-rs.tar
+  aff_dim: 128
+  # Number of seed/view pairs passed through frozen GraspNet Stage 2 together.
+  stage2_chunk_size: 1024
+
+
+geometry:
+  # Initial grasp filtering
+  max_width: 0.11
+
+  # Gripper geometry (meters)
+  finger_length: 0.06
+  finger_thickness: 0.01
+  palm_thickness: 0.01
+  height: 0.02
+
+  # Collision checking
+  approach_dist: 0.03
+  collision_thresh: 0.05
+  empty_thresh: 0.01
+
+  # Human affordance obstruction
+  sigma: 0.005
+
+  # GPU memory management
+  chunk: 1024
+  
+loss:
+  temperature: 0.25
+  affordance_threshold: 0.5
+  obstruct_dist_sigma: 0.005
+  cluster_eps: 0.015
+  cluster_min_samples: 3
+
+  obstruct_dist_weight: 1.0
+  obstruct_weight: 1.0
+  view_obstruct_weight: 1.0
+  collision_weight: 1.0
+
+training:
+  device: cuda:0
+  seed: 42
+  epochs: 30
+  batch_size: 2
+  workers: 16
+  learning_rate: 0.0003
+  min_learning_rate: 0.00001
+  weight_decay: 0.0001
+  gradient_clip_norm: 1.0
+  # Every experiment gets its own runs/<name> and tensorboard/<name> folders.
+  log_root: logs/full_shape_laso_separate_2048/
+  run_name: "v5"
+  resume_checkpoint: null

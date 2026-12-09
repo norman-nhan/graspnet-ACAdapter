@@ -6,74 +6,129 @@ learn grasp geometry from LASO or replace the GraspNet checkpoint.
 
 The default geometry is a GraspNet-style box proxy, NOT OpenArm.
 """
+import logging
 import math
 import torch
-from torch import nn
+from torch import chunk, nn
 from models.graspnet import GraspNet
+from models.backbone import Pointnet2Backbone
 from utils.loss_utils import (generate_grasp_views, batch_viewpoint_params_to_matrix,
                         GRASP_MAX_WIDTH, GRASP_MAX_TOLERANCE)
 
+GRASPNET_FEAT_DIM = 256
 
-def gather_seeds(x, idx):
+def gather_seeds(x: torch.Tensor, idx: torch.Tensor):
     # x: B,N,C; idx: B,S
     return x.gather(1, idx[..., None].expand(-1, -1, x.shape[-1]))
 
-
-class AffordanceEncoder(nn.Module):
-    def __init__(self, dim=64, neighbors=64):
-        super().__init__()
-        self.neighbors = neighbors
-        self.local = nn.Sequential(nn.Linear(4, 64), nn.ReLU(),
-                                   nn.Linear(64, dim), nn.ReLU())
-        self.global_net = nn.Sequential(nn.Linear(4, 64), nn.ReLU(),
-                                        nn.Linear(64, dim), nn.ReLU())
-        self.fuse = nn.Sequential(nn.Linear(2*dim, dim), nn.ReLU())
-
-    def forward(self, xyz, aff, seed):
-        # Local neighborhood is centered at each actual GraspNet seed.
-        with torch.no_grad():
-            idx = torch.cdist(seed, xyz).topk(
-                min(self.neighbors, xyz.shape[1]), largest=False).indices
-        b = torch.arange(xyz.shape[0], device=xyz.device)[:, None, None]
-        rel = (xyz[b, idx] - seed[:, :, None]) / 0.05
-        local = self.local(torch.cat([rel, aff[b, idx]], -1)).amax(2)
-        centered = (xyz - xyz.mean(1, keepdim=True)) / 0.1
-        global_f = self.global_net(torch.cat([centered, aff], -1)).amax(1)
-        return self.fuse(torch.cat([local, global_f[:, None].expand_as(local)], -1))
-
-
 def zero_last(module):
-    nn.init.zeros_(module[-1].weight)
-    nn.init.zeros_(module[-1].bias)
+    nn.init.zeros_(module.net[-1].weight)
+    nn.init.zeros_(module.net[-1].bias)
     return module
 
+class AffordanceEncoder(nn.Module):
+    """Encode affordance
+    
+    Parameters
+    ----------
+    dim: int
+        feature dimension of affordance
+    """
+    def __init__(self, dim=64):
+        super().__init__()
+        self.backbone = Pointnet2Backbone(input_feature_dim=1)
+        self.projection = nn.Sequential(
+            nn.Linear(256, dim),
+            nn.ReLU()
+        )
 
+    def forward(self, xyz, aff) -> torch.Tensor:
+        """
+        Parameters
+        ----------
+        xyz: torch.Tensor
+            Input point cloud (B, N, 3) in meters.
+
+        aff: torch.Tensor
+            Point-wise affordance scores (B, N, 1).
+
+        Returns
+        -------
+        aff_feat: torch.Tensor
+            Seed-wise affordance features (B, K, dim).
+        """
+
+        x = torch.cat([xyz, aff], dim=-1) # (B, N, 4)
+        features, aff_seed, endpoints = self.backbone(x) # (B, 256, K)
+        features = features.transpose(1, 2)# (B, K, 256)
+        return self.projection(features) # (B, K, dim)
+
+class ResidualMLP(nn.Module):
+    def __init__(
+        self,
+        input_dim,
+        out_dim,
+        hidden_dim=128,
+    ):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, out_dim)
+        )
+
+    def forward(self, x) -> torch.Tensor:
+        return self.net(x)
+
+class ResidualConv2d(nn.Module):
+    def __init__(
+        self,
+        input_dim,
+        out_dim,
+        hidden_dim=128,
+        kernel_size=1,
+    ):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(input_dim, hidden_dim, kernel_size),
+            nn.ReLU(),
+            nn.Conv2d(hidden_dim, out_dim, kernel_size)
+        )
+    
+    def forward(self, x) -> torch.Tensor:
+        return self.net(x)
+    
 class AffordanceGraspNet(nn.Module):
-    """
-    view_adapter:
-        A MLP that produce residual score from GraspNet's ApproachNet. 
-        The purpose is to rank view that not obstruct human affordance higher.
-        It takes 
-    """
-    def __init__(self, checkpoint=None, num_view=300, num_angle=12,
-                 num_depth=4, aff_dim=64):
+    def __init__(
+        self, 
+        checkpoint=None, 
+        num_view=300,
+        num_angle=12,
+        num_depth=4, 
+        aff_dim=64
+    ):
         super().__init__()
         self.num_angle, self.num_depth = num_angle, num_depth
-        self.graspnet = GraspNet(input_feature_dim=0, num_view=num_view,
-                                num_angle=num_angle, num_depth=num_depth,
-                                is_training=False)
+
+        self.graspnet = GraspNet(
+            num_view=num_view,
+            num_angle=num_angle, 
+            num_depth=num_depth,
+            is_training=False
+        )
+        
         if checkpoint is not None:
             ckpt = torch.load(checkpoint, map_location='cpu')
             self.graspnet.load_state_dict(ckpt.get('model_state_dict', ckpt))
         self.graspnet.requires_grad_(False).eval()
-        self.register_buffer('views', generate_grasp_views(num_view))
-        self.aff_encoder = AffordanceEncoder(aff_dim)
-        self.view_adapter = zero_last(nn.Sequential(
-            nn.Linear(256+aff_dim, 128), nn.ReLU(),
-            nn.Linear(128, num_view)))
-        self.rotation_adapter = zero_last(nn.Sequential(
-            nn.Conv2d(256+aff_dim+3, 128, 1), nn.ReLU(),
-            nn.Conv2d(128, num_angle, 1)))
+        
+        self.aff_encoder = AffordanceEncoder(dim=aff_dim)
+        fused_dim = GRASPNET_FEAT_DIM + aff_dim
+        self.seed_adapter = ResidualMLP(input_dim=fused_dim, out_dim=1) # predict seed score
+        self.view_adapter = zero_last(ResidualMLP(input_dim=fused_dim, out_dim=num_view))
+        self.rotation_adapter = zero_last(ResidualConv2d(input_dim=fused_dim + 3, out_dim=num_angle))
+
+        self.register_buffer("views", generate_grasp_views(num_view))
 
     @property
     def adapter_modules(self):
@@ -82,6 +137,7 @@ class AffordanceGraspNet(nn.Module):
             'aff_encoder': self.aff_encoder,
             'view_adapter': self.view_adapter,
             'rotation_adapter': self.rotation_adapter,
+            'seed_adapter': self.seed_adapter,
         }
 
     def adapter_parameters(self):
@@ -115,81 +171,178 @@ class AffordanceGraspNet(nn.Module):
         self.graspnet.eval()
         return self
 
-    def forward(self, xyz, aff, pool_views=5, eval_views=None, max_seeds=128):
+    def forward(
+        self, 
+        xyz: torch.Tensor, 
+        aff: torch.Tensor,
+        chunk_size: int = 1024,
+    ):
         """xyz B,N,3 in meters; aff B,N,1. Train with eval_views=None.
         Inference may set eval_views=1 to crop only the best adapted view in pool.
         Returns tensors B,S,V,A,D (pose tensors have trailing coordinates).
+
+        Parameters
+        ----------
+        xyz: torch.Tensor 
+            float tensor of shape (B, 2048, 3). point cloud data in meters.
+        aff: torch.Tensor
+            float tensor of shape (B, 2048) or (B, 2048, 1). affordance score (0,1) for each point.
+        pool_views: int
+            number of views to be evaluated. this parameter affect runtime memory. large value requires more memory.
+        eval_views: int
+            number of views during evaluation. by default eval_views=1 during inference and eval_views=None during training
+        max_seeds: int
+            number of seed to be evaluated. this parameter affect runtime memory. large value requires more memory.
+
+        Returns
+        -------
+        endpoints: dict
         """
+        endpoints = {}
+        endpoints["point_clouds"] = xyz
+        
         if aff.ndim == 2:
             aff = aff.unsqueeze(-1)
+        
+        endpoints["affordance"] = aff
+
+        # ---------------------------------------
+        # 1. Get predictions from GraspNet 1st Stage
+        # ---------------------------------------
+
         with torch.no_grad():
-            ep = self.graspnet.view_estimator({'point_clouds': xyz})
-            seed = ep['fp2_xyz']
-            feat = ep['fp2_features'].transpose(1, 2)
-            base = ep['view_score']
-            obj = ep['objectness_score'].argmax(1).bool()
-            # Cap memory. Favor foreground; rank by best frozen view score.
-            if max_seeds is not None and max_seeds < seed.shape[1]:
-                idx = base.amax(-1).masked_fill(~obj, -torch.inf).topk(max_seeds).indices
-                seed, feat, base = [gather_seeds(t, idx) for t in (seed, feat, base)]
-                obj = obj.gather(1, idx)
-            else:
-                idx = torch.arange(seed.shape[1], device=xyz.device)[None].expand(seed.shape[0], -1)
-        af = self.aff_encoder(xyz, aff, seed)
-        view_delta = self.view_adapter(torch.cat([feat, af], -1))
-        adapted = base + view_delta
-        # Fixed shortlist so training can score every evaluated view.
-        view_idx = base.topk(min(pool_views, base.shape[-1]), dim=-1).indices
-        if eval_views is not None:
-            if self.training:
-                raise ValueError('Do not hard-select adapted views during training')
-            rank = adapted.gather(-1, view_idx).topk(min(eval_views, view_idx.shape[-1]), dim=-1).indices
-            view_idx = view_idx.gather(-1, rank)
-        view_logits = adapted.gather(-1, view_idx)
-        B, S, V = view_idx.shape
-        A, D = self.num_angle, self.num_depth
-        stage2 = self.graspnet.grasp_generator
-        outputs = {k: [] for k in ('quality', 'angle_logits', 'width', 'raw_width', 'rotation', 'rotation_delta')}
-        for v in range(V):
-            with torch.no_grad():
-                direction = -self.views[view_idx[:, :, v]] # self.views refer to sefl.register_buffer("views")
-                r0 = batch_viewpoint_params_to_matrix(direction.reshape(-1, 3),
-                            xyz.new_zeros(B*S)).reshape(B,S,3,3)
-                crop = stage2.crop(seed.contiguous(), xyz.contiguous(), r0.contiguous())
-                pred = stage2.operation(crop, {})
-                pred = stage2.tolerance(crop, pred)
-                # B,A,S,D -> B,S,A,D
-                quality = (pred['grasp_score_pred'] * pred['grasp_tolerance_pred']
-                           / GRASP_MAX_TOLERANCE).permute(0,2,1,3)
-                angle_logits = pred['grasp_angle_cls_pred'].permute(0,2,1,3)
-                raw_width = (1.2*pred['grasp_width_pred']).permute(0,2,1,3)
-                width = raw_width.clamp(0, GRASP_MAX_WIDTH)
-                angle = torch.arange(A, device=xyz.device, dtype=xyz.dtype)*math.pi/A
-                dirs = direction[:,:,None,:].expand(B,S,A,3).reshape(-1,3)
-                angles = angle[None,None].expand(B,S,A).reshape(-1)
-                rotation = batch_viewpoint_params_to_matrix(dirs, angles).reshape(B,S,A,3,3)
-                rotation = rotation[:,:,:,None].expand(B,S,A,D,3,3)
-            cond = torch.cat([af, direction], -1).transpose(1,2)[...,None].expand(-1,-1,-1,D)
-            delta = self.rotation_adapter(torch.cat([crop, cond],1)).permute(0,2,1,3)
-            for key, value in zip(outputs, (quality, angle_logits, width, raw_width, rotation, delta)):
-                outputs[key].append(value)
-        out = {k: torch.stack(v, dim=2) for k,v in outputs.items()}
-        shape = (B,S,V,A,D)
-        out.update(
-            translation=seed[:,:,None,None,None,:].expand(*shape,3),
-            depth=((torch.arange(D,device=xyz.device,dtype=xyz.dtype)+1)*0.01).view(1,1,1,1,D).expand(shape),
-            objectness=obj[:,:,None,None,None].expand(shape),
-            view_index=view_idx, 
-            seed_index=idx,
-            view_logits=view_logits, 
-            view_delta=view_delta
+            """
+            GraspNet Stage 1's outs description:
+            
+            From N points K is the number of seeds (points) chosen by GraspNet 1st module.
+            D is the feature dimension = 256.
+            300 is the number of generated views per seed.
+            Both 300 and 256 is fixed to GraspNet checkpoint and cannot be changed.
+            """
+            # GraspNet pass args in a dict. Be careful when passing dict because it is mutable!
+            stage1_outs = self.graspnet.view_estimator(endpoints.copy()) 
+            seed = stage1_outs['fp2_xyz'] # (B, K, 3)
+            feat = stage1_outs['fp2_features'].transpose(1, 2) # (B, D=256, K) -> (B, K, D)
+            view_score = stage1_outs['view_score'] # (B, K, 300)
+            objness_score = stage1_outs['objectness_score'].argmax(1).bool() # (B, K)
+            
+            endpoints["stage1_outs"] = stage1_outs
+        
+        # -------------------------
+        # 2. Adaptation Stage
+        # -------------------------
+        
+        aff_feat = self.aff_encoder(xyz, aff) # trainable aff feat (B, K, aff_dim)
+        fused_feat = torch.cat([feat, aff_feat], dim=-1) # fused feat (B, K, 256 + aff_dim)
+
+        # -----------------------------------
+        # 2.1. Predict seed score
+        # -----------------------------------
+    
+        seed_logits = self.seed_adapter(fused_feat).squeeze(-1) # (B, K)
+        seed_score = torch.sigmoid(seed_logits) # apply sigmoid to get seed score
+
+        # -----------------------------------
+        # 2.2. Adapt view score
+        # -----------------------------------
+        view_delta = self.view_adapter(fused_feat)
+        adapt_view_score = view_score + view_delta # (B, K, 300)
+
+        endpoints.update({
+            "seed_xyz": seed,
+            "seed_score": seed_score,
+            "objectness_mask": objness_score,
+            "view_score": view_score,
+            "view_delta": view_delta,
+            "adapt_view_score": adapt_view_score, # adapt = view score + view delta
+        })        
+
+        logging.debug("Is view score and adapt view score close? %s", torch.allclose(view_score, adapt_view_score))
+        
+        # ------------------------
+        # 3. Select topk views
+        # ------------------------
+        # View should be selected from high score seed -> high score view but seed score is just initialized so cannot do that for now.
+        # NOT IMPLEMENTED YET. USE ALL SEED AND VIEW FOR NOW
+        B, K, V = adapt_view_score.shape
+        
+        # ---------------------------
+        # 4. Generate view rotations
+        # ---------------------------
+        
+        # Generate rotation matrices for all 300 views
+        view_rot = batch_viewpoint_params_to_matrix( # (V, 3, 3)
+            batch_towards=-self.views,
+            batch_angle=torch.zeros(
+                V,
+                device=seed.device,
+                dtype=seed.dtype
+            )
         )
-        # A simple additive joint policy. The weights are design choices,
-        # not calibrated probabilities or an exact reproduction of pred_decode.
-        out['logits'] = (view_logits[...,None,None] + out['quality']
-                         + out['angle_logits'].log_softmax(dim=3)
-                         + out['rotation_delta'])
-        return out
+        endpoints.update({
+            "view_xyz": self.views,
+            "view_rot": view_rot,
+        })
+
+        # -----------------------------------
+        # 5. Get GraspNet Stage 2 prediction
+        # -----------------------------------
+        with torch.no_grad():
+            stage2_outs = self.evaluate_all_views(stage1_outs=stage1_outs.copy(), chunk_size=chunk_size)
+        endpoints['stage2_outs'] = stage2_outs
+
+        return endpoints
+    
+    @torch.no_grad()
+    def evaluate_all_views(
+        self,
+        stage1_outs,
+        chunk_size=1024
+    ):
+        seed = stage1_outs["fp2_xyz"]
+
+        B, K, _ = seed.shape
+        V = self.views.shape[0]
+
+        view_rot = batch_viewpoint_params_to_matrix(
+            batch_towards=-self.views,
+            batch_angle=seed.new_zeros(V)
+        )
+
+        outputs = {
+            "grasp_score_pred": [],
+            "grasp_angle_cls_pred": [],
+            "grasp_width_pred": [],
+            "grasp_tolerance_pred": [],
+        }
+
+        for start in range(0, K * V, chunk_size):
+            end = min(start + chunk_size, K * V)
+            pair_inds = torch.arange(start, end, device=seed.device)
+            seed_inds = pair_inds // V
+            view_inds = pair_inds % V
+
+            chunk_seed = seed[:, seed_inds, :] # (B, C, 3)
+            chunk_rot = view_rot[view_inds]
+            chunk_rot = chunk_rot.unsqueeze(0).expand(B, -1, -1, -1).contiguous() # (B, C, 3, 3)
+
+            stage2_inputs = stage1_outs.copy()
+            stage2_inputs.update({
+                "fp2_xyz": chunk_seed.contiguous(),
+                "grasp_top_view_rot": chunk_rot,
+            })
+
+            stage2_outs = self.graspnet.grasp_generator(stage2_inputs)
+
+            for key in outputs:
+                outputs[key].append(stage2_outs[key])
+
+        for key in outputs:
+            pred = torch.cat(outputs[key], dim=2) # (B, A, K*V, D)
+            pred = pred.reshape(B, self.num_angle, K, V, self.num_depth)
+            outputs[key] = pred.permute(0, 2, 3, 1, 4).contiguous() # (B, K, V, A, D)
+
+        return outputs
 
 @torch.no_grad()
 def decode_best(out, valid, topk=10):

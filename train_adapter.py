@@ -18,11 +18,15 @@ import yaml
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
-
 from models.adapter import AffordanceGraspNet
+from models.adapter_loss import (
+    compute_collision_loss,
+    compute_obstruct_dist_loss,
+    compute_obstruct_loss,
+    compute_view_obstruct_loss,
+)
 from dataset.laso_dataset import LASODataset, split_dataset
 from utils.metric import Metric
-from utils.geometry_cost import GeometryCost
 
 def seed_everything(seed):
     random.seed(seed)
@@ -42,69 +46,15 @@ def move_batch(batch, device):
         for key, value in batch.items()
     }
 
-def compute_obstructed_metrics(logits, costs, valid, temperature):
-    """
-    Compute obstructed metrics.
-    
-    Expected_cost = Ei~p[C(i)] = Sum of p(i)C(i), where C(i) is Obstructed cost of candidate i-th, p(i) is probability of candidate i-th
-
-    Selected cost = C(argmax_i(p(i))), it means Obstructed cost of highest probability candidates.
-
-    Returns
-    -------
-    dict:
-        expected_cost: used for gradient
-        selected_cost: used for evaluate
-    """
-    logits = logits.flatten(start_dim=1)
-    costs = costs.flatten(start_dim=1)
-    valid = valid.flatten(start_dim=1)
-
-    covered = valid.any(dim=1)
-
-    if not covered.any():
-        return None
-
-    masked_logits = (
-        logits[covered] / temperature
-    ).masked_fill(
-        ~valid[covered],
-        -torch.inf
-    )
-
-    probability = masked_logits.softmax(dim=1)
-
-    expected = (
-        probability * costs[covered].detach()
-    ).sum(dim=1)
-
-    best_index = masked_logits.argmax(
-        dim=1,
-        keepdim=True
-    )
-
-    selected = costs[covered].gather(
-        dim=1,
-        index=best_index
-    ).squeeze(dim=1)
-
-    return {
-        "expected_cost": expected.mean(),
-        "selected_cost": selected.mean().detach()
-    }
-
-
 def run_epoch(model, loader, config, device, optimizer=None, epoch=1, total_epochs=1):
-
-
     training = optimizer is not None
     model.train(training)
 
     metric = Metric()
-    geometry_cost = GeometryCost(**config["geometry"])
 
     loss_config = config["loss"]
     model_config = config["model"]
+    geometry_config = config["geometry"]
     training_config = config["training"]
 
     mode = "Train" if training else "Validation"
@@ -115,7 +65,7 @@ def run_epoch(model, loader, config, device, optimizer=None, epoch=1, total_epoc
         dynamic_ncols=True
     )
 
-    for batch in tqdm(loader, leave=False):
+    for batch in progress_bar:
 
         batch = move_batch(batch, device)
 
@@ -128,41 +78,47 @@ def run_epoch(model, loader, config, device, optimizer=None, epoch=1, total_epoc
             output = model(
                 batch["points"],
                 batch["affordance"],
-                pool_views=int(model_config["pool_views"]),
-                eval_views=None,
-                max_seeds=int(model_config["max_seeds"])
+                chunk_size=int(model_config["stage2_chunk_size"]),
             )
 
-            # Geometry evaluation
-            costs, valid = geometry_cost.compute(
+            obstruct_dist_loss = compute_obstruct_dist_loss(
                 output,
-                batch["points"],
-                batch["affordance"]
+                sigma=float(loss_config["obstruct_dist_sigma"]),
+                threshold=float(loss_config["affordance_threshold"]),
+                cluster_eps=float(loss_config["cluster_eps"]),
+                min_samples=int(loss_config["cluster_min_samples"]),
+            )
+            obstruct_loss = compute_obstruct_loss(output)
+            view_obstruct_loss = compute_view_obstruct_loss(
+                output,
+                temperature=float(loss_config["temperature"]),
+                max_width=float(geometry_config["max_width"]),
+                finger_length=float(geometry_config["finger_length"]),
+                finger_thickness=float(geometry_config["finger_thickness"]),
+                palm_thickness=float(geometry_config["palm_thickness"]),
+                height=float(geometry_config["height"]),
+                sigma=float(geometry_config["sigma"]),
+                chunk_size=int(geometry_config["chunk"]),
+            )
+            collision_loss = compute_collision_loss(
+                output,
+                temperature=float(loss_config["temperature"]),
+                max_width=float(geometry_config["max_width"]),
+                finger_length=float(geometry_config["finger_length"]),
+                finger_thickness=float(geometry_config["finger_thickness"]),
+                palm_thickness=float(geometry_config["palm_thickness"]),
+                height=float(geometry_config["height"]),
+                approach_dist=float(geometry_config["approach_dist"]),
+                collision_thresh=float(geometry_config["collision_thresh"]),
+                empty_thresh=float(geometry_config["empty_thresh"]),
+                chunk_size=int(geometry_config["chunk"]),
             )
 
-            # Update feasibility statistics
-            valid_count = metric.update_validity(valid)
-
-            # Policy objective
-            obstructed_metrics = compute_obstructed_metrics(
-                output["logits"],
-                costs,
-                valid,
-                float(loss_config["temperature"])
-            )
-            
-            if obstructed_metrics is None:
-                continue
-
-            # Regularization
-            view_l2 = output["view_delta"].square().mean()
-            rotation_l2 = output["rotation_delta"].square().mean()
-
-            # Total loss
             loss = (
-                obstructed_metrics["expected_cost"]
-                + float(loss_config["view_delta_l2"]) * view_l2
-                + float(loss_config["rotation_delta_l2"]) * rotation_l2
+                float(loss_config["obstruct_dist_weight"]) * obstruct_dist_loss
+                + float(loss_config["obstruct_weight"]) * obstruct_loss
+                + float(loss_config["view_obstruct_weight"]) * view_obstruct_loss
+                + float(loss_config["collision_weight"]) * collision_loss
             )
 
             # Optimization
@@ -177,22 +133,31 @@ def run_epoch(model, loader, config, device, optimizer=None, epoch=1, total_epoc
 
                 optimizer.step()
 
-
-            # Update epoch metrics
+            raw_width = 1.2 * output["stage2_outs"]["grasp_width_pred"]
+            candidate_valid = (
+                output["objectness_mask"][:, :, None, None, None]
+                & (raw_width > 0)
+                & (raw_width <= float(geometry_config["max_width"]))
+            )
+            metric.update_validity(candidate_valid)
+            batch_size = batch["points"].shape[0]
             metric.update(
                 metrics={
-                    "expected_cost": obstructed_metrics["expected_cost"],
-                    "selected_cost": obstructed_metrics["selected_cost"],
                     "loss": loss,
-                    "view_delta_l2": view_l2,
-                    "rotation_delta_l2": rotation_l2
+                    "obstruct_dist_loss": obstruct_dist_loss,
+                    "obstruct_loss": obstruct_loss,
+                    "view_obstruct_loss": view_obstruct_loss,
+                    "collision_loss": collision_loss,
+                    "seed_score_mean": output["seed_score"].mean(),
+                    "view_delta_abs_mean": output["view_delta"].abs().mean(),
                 },
-                weight=valid_count
+                weight=batch_size,
             )
             progress_bar.set_postfix(
                 loss=f"{loss.item():.4f}",
-                expected=f"{obstructed_metrics['expected_cost'].item():.4f}",
-                selected=f"{obstructed_metrics['selected_cost'].item():.4f}",
+                seed=f"{obstruct_loss.item():.4f}",
+                view=f"{view_obstruct_loss.item():.4f}",
+                collision=f"{collision_loss.item():.4f}",
                 coverage=f"{metric.covered_examples / metric.examples:.2%}"
             )
 
@@ -200,12 +165,10 @@ def run_epoch(model, loader, config, device, optimizer=None, epoch=1, total_epoc
 
 def adapter_checkpoint(model, optimizer, scheduler, epoch, config, validation, base_path):
     return {
+        'schema': 2,
         'epoch': epoch,
         'adapter_state_dict': model.adapter_state_dict(),
         'adapter_config': {
-            'num_view': int(config['model']['num_view']),
-            'num_angle': int(config['model']['num_angle']),
-            'num_depth': int(config['model']['num_depth']),
             'aff_dim': int(config['model']['aff_dim']),
         },
         'base_graspnet': {
@@ -271,9 +234,6 @@ def main():
         raise FileNotFoundError(f'Frozen GraspNet checkpoint not found: {base_path}')
     model = AffordanceGraspNet(
         checkpoint=base_path,
-        num_view=int(config['model']['num_view']),
-        num_angle=int(config['model']['num_angle']),
-        num_depth=int(config['model']['num_depth']),
         aff_dim=int(config['model']['aff_dim']),
     ).to(device)
 
@@ -312,7 +272,7 @@ def main():
     else:
         run_dir = (log_root / run_name).resolve()
         run_dir.mkdir(parents=True, exist_ok=False)
- 
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
@@ -349,10 +309,12 @@ def main():
         with logging_redirect_tqdm():
             for epoch in tqdm(range(start_epoch, epochs + 1), desc=f"Overall progress", dynamic_ncols=True):
                 train_metrics = run_epoch(
-                    model, train_loader, config, device, optimizer
+                    model, train_loader, config, device, optimizer,
+                    epoch=epoch, total_epochs=epochs,
                 )
                 validation_metrics = run_epoch(
-                    model, val_loader, config, device
+                    model, val_loader, config, device,
+                    epoch=epoch, total_epochs=epochs,
                 )
                 for split_name, metrics in (
                     ('train', train_metrics), ('validation', validation_metrics)

@@ -47,7 +47,7 @@ def material(shader: str, color=(1.0, 1.0, 1.0, 1.0), point_size=None):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--path", required=True, help="Adapter prediction NPZ")
-    parser.add_argument("--top-k", type=int, default=20)
+    parser.add_argument("--topk", type=int, default=20)
     parser.add_argument("--point-size", type=int, default=7)
     parser.add_argument("--color-percentile", type=float, default=95.0)
     args = parser.parse_args()
@@ -76,7 +76,7 @@ def main() -> None:
     if not cloud.has_colors() or len(cloud.colors) != len(cloud.points):
         raise RuntimeError("Open3D point cloud did not retain per-point colors")
 
-    top_k_indices = np.argsort(grasps[:, 0])[::-1][: args.top_k]
+    top_k_indices = np.argsort(grasps[:, 0])[::-1][: args.topk]
     top_k_grasps = grasps[top_k_indices]
     grasp_group = GraspGroup(top_k_grasps).to_open3d_geometry_list()
 
